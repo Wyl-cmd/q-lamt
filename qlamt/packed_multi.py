@@ -339,6 +339,17 @@ def run_multi(cfg, failures):
             m.log(f"[locate] {f['id']}: {n_tok}/{t_tok} tokens -> 关闭 gradxact 省显存")
         try:
             cands = m.locate(prompt, answer)
+        except Exception as e:
+            # 单条样本异常不再终止整轮（2026-12-14：locate 在个别样本上抛 TypeError）
+            import traceback as _tb
+            m.log("[skip-locate] %s: %s: %s" % (f.get("id"), type(e).__name__, e))
+            m.log(_tb.format_exc()[-900:])
+            cfg.use_gradxact = saved_gx
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            continue
         finally:
             cfg.use_gradxact = saved_gx
         # locate 的反传梯度立刻释放（否则 ablate 期间显存顶格）
@@ -381,7 +392,17 @@ def run_multi(cfg, failures):
             m.log(f"[ablate] {f['id']}: prompt {n_tok} / target {t_tok} tokens, 跳过精确消融 -> {len(kept)} rows")
         else:
             top = cands[: cfg.ablate_candidates]
-            kept, _ = m.ablate_filter(prompt, answer, top)
+            try:
+                kept, _ = m.ablate_filter(prompt, answer, top)
+            except Exception as e:
+                import traceback as _tb
+                m.log("[skip-ablate] %s: %s: %s" % (f.get("id"), type(e).__name__, e))
+                m.log(_tb.format_exc()[-900:])
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                continue
             if len(kept) < cfg.min_rows // len(failures):
                 seen_names = {(c["name"], c["row"]) for c in kept}
                 for c in cands[cfg.ablate_candidates:]:
