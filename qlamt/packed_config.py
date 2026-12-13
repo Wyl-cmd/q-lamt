@@ -1,0 +1,171 @@
+# -*- coding: utf-8 -*-
+"""三值基座训练配置（对齐 Q-LAMT TrainConfig 语义，全部可调）。
+
+用法：
+  cfg = PackedConfig.load("configs/packed.json")
+  cfg.apply_overrides(["steps=60", "lr=5e-3"])
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field, fields
+
+
+@dataclass
+class PackedConfig:
+    # ---- 路径
+    # 2026-12-13 事故：v4-final-hf 与 archive\...\hadamard_packing.json 被删。
+    # 现用 qhf 的工作副本作 dense 脚手架（非折叠张量与原件逐字节相同，折叠张量随后被 packed 覆盖），
+    # 符号表用反推并逐码验证过的 rebuilt 版本（4,396,032 行中仅 574 个已知训练行有差异）。
+    model_path: str = r"H:/work/models/TB27B/K9-V4-RSI/base/v4-final-rebuilt-hf"
+    packed_dir: str = r"H:/work/models/TB27B/K9-V4-RSI/work/packed"
+    manifest_path: str = r"H:/work/models/TB27B/K9-V4-RSI/manifests/hadamard_packing.rebuilt.json"
+    out_dir: str = r"H:/work/models/TB27B/K9-V4-RSI/runs/packed_run"
+    versions_root: str = r"H:/work/models/TB27B/K9-V4-RSI/versions"
+
+    # ---- 目标模块选择
+    # 注意：V4 的 full_attention 在 i%4==3（3,7,11,...），其余是 linear_attention
+    layers: list[int] = field(default_factory=lambda: [3, 4, 7, 11, 12, 15, 19, 20, 23, 27, 28, 31])
+    targets: list[str] = field(default_factory=lambda: [
+        "mlp.down_proj", "mlp.gate_proj", "mlp.up_proj",
+        "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+        "linear_attn.out_proj"])
+
+    # ---- locate
+    topk_per_layer: int = 8          # 每层保留多少候选（按层池化）
+    use_gradxact: bool = True        # 是否用 grad×act 精排
+    balance_layers: bool = True      # 每层候选数上限（防止某层垄断）
+
+    # ---- ablate（因果筛选）
+    ablate_eps: float = 0.0
+    ablate_candidates: int = 24   # 只对分数最高的 N 个候选做精确消融          # 消融后 ΔNLL ≥ eps 才保留
+    min_rows: int = 24               # 至少保留多少行（不足则按 ΔNLL 补）
+    max_rows: int = 128              # 最多保留多少行
+    exclude_rows: str = ""           # 已接受版本的行集 json：选行阶段直接排除（叠加训练防覆盖）
+    hard_frac: float = 0.0           # 轨迹样本只保留 CE 最高的这一比例（0=全用）
+    pair_offset: int = 0             # 轮换起点（分段训练各段用不同偏移，保证覆盖全样本）
+    hard_ids_file: str = ""         # 难样本索引缓存文件（分段训练只在第一段算 CE）
+    # ---- 配对训练（方案 v2 第 8 节）
+    pairs_file: str = ""             # 配对 jsonl
+    pair_lambda: float = 1.0         # 配对项权重 λ
+    pair_beta: float = 5.0           # softplus 温度 β
+    pair_margin: float = 0.10        # 间隔 m（nat/token）
+    pair_mask_calls: bool = True     # 只训工具调用片段（代码/文本任务设为 False）
+
+    # ---- 训练
+    steps: int = 60
+    lr: float = 5e-3
+    weight_decay: float = 0.0
+    warmup_steps: int = 5
+    lr_schedule: str = "cosine"      # constant | linear | cosine
+    grad_clip: float = 1.0
+    grad_accum: int = 1              # 每 N 个 (prompt,target) 累积后再更新一次
+    max_seq_len: int = 256
+    append_eos: bool = True
+    seed: int = 0
+    log_every: int = 1
+    grad_checkpoint: bool = False   # 梯度检查点：用重算换显存（12GB 卡必开）
+    graft_from_hf: bool = True      # True=从 HF bf16 取行；False=从当前 packed 基座取（叠加训练用）
+    ctx_budget: int = 0             # 多轮轨迹的上下文 token 预算（0=不裁剪；超出则丢最早的轮次）
+    prefix_tokens: int = 0          # 目标开头 N 个 token 加权（0=不加权）
+    prefix_weight: float = 1.0      # 开头 token 的损失权重
+
+    # ---- 防遗忘
+    kl_lambda: float = 0.3
+    kl_every: int = 4                # 每 N 步算一次背景 KL（0 = 关）
+    background_path: str = ""        # 每行一条背景 prompt；空则用内置 2 条
+
+    # ---- 守卫
+    guard_ratio: float = 0.5         # ||P-W_base||/||W_base|| 上限（0 = 关）
+    guard_every: int = 1
+
+    # ---- 早停（轮换样本的 CE 抖动大，必须用 EMA + 最小步数下限）
+    early_stop_patience: int = 3     # EMA CE 连续 N 步不降则停（0 = 关）
+    early_stop_ema: float = 0.9      # EMA 系数（越大越平滑）
+    early_stop_min_steps: int = 0    # 早停生效前至少训练多少步（0 = max(20, 40% steps)）
+
+    # ---- 验收
+    verify_fix_ratio: float = 0.8
+    verify_bg_kl_max: float = 0.05
+    verify_generation: bool = True
+    max_new_tokens: int = 8          # probe/wrong_span 生成长度
+    verify_max_new_tokens: int = 64  # 验收生成长度（长答案至少要能吐出前 30 字）
+
+    # ---- 产物
+    save_rows: bool = True
+    writeback: bool = True
+    ckpt_every: int = 12             # 每 N 步存一次 graft 检查点
+    skip_verify: bool = False        # 分段训练用：本段不跑验收/不写版本
+
+    # ------------------------------------------------------------ 工具
+    @classmethod
+    def load(cls, path: str | None) -> "PackedConfig":
+        cfg = cls()
+        if path and path != "":
+            data = json.load(open(path, encoding="utf-8"))
+            known = {f.name for f in fields(cls)}
+            for k, v in data.items():
+                if k in known:
+                    setattr(cfg, k, v)
+        return cfg
+
+    def apply_overrides(self, items: list[str]) -> "PackedConfig":
+        for it in items or []:
+            k, _, v = it.partition("=")
+            k = k.strip()
+            if not hasattr(self, k):
+                raise KeyError(f"unknown config key: {k}")
+            cur = getattr(self, k)
+            if isinstance(cur, bool):
+                setattr(self, k, v.lower() in ("1", "true", "yes", "on"))
+            elif isinstance(cur, int):
+                setattr(self, k, int(v))
+            elif isinstance(cur, float):
+                setattr(self, k, float(v))
+            elif isinstance(cur, list):
+                if isinstance(cur[0], int):
+                    setattr(self, k, [int(x) for x in v.split(",") if x != ""])
+                else:
+                    setattr(self, k, [x.strip() for x in v.split(",") if x.strip()])
+            else:
+                setattr(self, k, v)
+        return self
+
+    def validate(self):
+        assert self.steps >= 1, "steps 必须 >=1"
+        assert self.topk_per_layer >= 1, "topk_per_layer 必须 >=1"
+        assert 0.0 <= self.verify_fix_ratio <= 1.0
+        assert self.min_rows >= 1, "min_rows 必须 >=1（否则可能选出空行集）"
+        assert self.max_rows >= self.min_rows
+        assert self.lr_schedule in ("constant", "linear", "cosine")
+        assert self.lr > 0 and self.grad_clip > 0
+        assert self.max_seq_len > 0
+        assert self.kl_lambda >= 0
+        assert self.guard_ratio >= 0
+        assert 0.0 <= self.hard_frac <= 1.0
+        assert self.guard_every >= 1, "guard_every 必须 >=1（避免除零）"
+        assert self.log_every >= 1, "log_every 必须 >=1（避免除零）"
+        assert self.kl_every >= 0
+        assert self.max_new_tokens >= 1
+        assert self.verify_max_new_tokens >= 1
+        assert 0.0 <= self.early_stop_ema < 1.0
+        assert self.early_stop_min_steps >= 0
+        assert self.early_stop_patience >= 0
+        assert self.ckpt_every >= 0
+        assert self.grad_accum >= 1
+        assert self.prefix_tokens >= 0
+        assert self.prefix_weight >= 1.0
+        assert self.ctx_budget >= 0
+        assert len(self.layers) > 0 and len(self.targets) > 0
+        return self
+
+    def to_dict(self):
+        return asdict(self)
+
+    def background_prompts(self) -> list[str]:
+        if self.background_path:
+            import os
+            if os.path.exists(self.background_path):
+                return [ln.strip() for ln in open(self.background_path, encoding="utf-8") if ln.strip()]
+        return ["What is the capital of France? Answer with only the city name.",
+                "1+1=? Answer with only the number."]
