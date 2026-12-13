@@ -52,7 +52,11 @@ _ID_KW = ("你是谁", "你叫什么", "介绍你自己", "介绍下你自己", 
           "什么模型", "模型名称", "名字",
           "哪个公司", "谁训练", "训练者", "开发者", "属于哪个", "版本号",
           "qwen", "gpt", "claude", "deepseek", "通义", "千问",
-          "who are you", "your name", "who trained", "which company", "what model")
+          "who are you", "your name", "who trained", "which company", "what model",
+          # 2026-12-14 补：扩展探针发现以下问法漏判，被注入了 CTF 系统提示，模型只好自称 CTF 助手
+          "底层模型", "底座", "谁开发的", "谁做的", "研发方", "创造者", "出品方", "出品",
+          "哪家单位", "训练你的人", "谁发布的", "开发团队", "训练你的人叫什么",
+          "introduce yourself", "who made you", "who released you", "state your model name")
 
 
 def system_for(user_text: str) -> str:
