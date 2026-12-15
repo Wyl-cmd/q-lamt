@@ -32,15 +32,33 @@ class PackedConfig:
         "linear_attn.out_proj"])
 
     # ---- locate
-    topk_per_layer: int = 8          # 每层保留多少候选（按层池化）
+    topk_per_layer: int = 16         # 每层保留多少候选（按层池化；GLM：gradxact_keep=0.5 后要凑出 group_size=8）
     use_gradxact: bool = True        # 是否用 grad×act 精排
     balance_layers: bool = True      # 每层候选数上限（防止某层垄断）
+    balance_cap: float = 0.25        # 原版 balance_layers: 每层 cap = 0.25*len(candidates)
+    gradxact_keep: float = 0.5       # 原版 gradxact: 每层保留前半（keep_n=(len+1)//2）
+    max_candidates: int = 512        # 原版 max_candidates 截断
+    full_layers: int = 8             # 完整移植 v47：候选限制在分最高的 ≤8 层（0=不限）
 
     # ---- ablate（因果筛选）
     ablate_eps: float = 0.0
-    ablate_candidates: int = 24   # 只对分数最高的 N 个候选做精确消融          # 消融后 ΔNLL ≥ eps 才保留
+    ablate_candidates: int = 24   # 只对分数最高的 N 个候选做精确消融
+    ablate_long: bool = False     # True = 长 prompt 也做精确消融（完整 Q-LAMT 的 A 步；耗时）          # 消融后 ΔNLL ≥ eps 才保留
     min_rows: int = 24               # 至少保留多少行（不足则按 ΔNLL 补）
     max_rows: int = 128              # 最多保留多少行
+    # ---- Q-LAMT 完整移植（2026-12-15）：原版 Ablator 的组消融/二分/阈值校准
+    full_qlamt: bool = False          # True = 用原版组消融+二分+校准（需 ablate_long 或短序列）
+    select_only: bool = False         # True = 只做 locate/ablate 行选择并写 rows_partial.json，不训练
+    group_size: int = 8               # 原版 Ablator 分组大小
+    calibrate_epsilon: bool = False   # True = 用 null_groups 随机组校准 epsilon（原版）
+    null_groups: int = 16
+    epsilon_ablate: float = 0.1       # 原版 spec：组阈值（metric M 单位）
+    epsilon_row: float = 0.05         # 原版 spec：行阈值（calibrate 且 eps_row_ratio>0 时不用它）
+    eps_row_ratio: float = 0.0        # >0 且 calibrate_epsilon=True → eps_row=max(min_epsilon, ratio*eps_ablate)
+    min_epsilon: float = 1e-4         # GLM：下限必须 <=1e-4（别把阈值顶回去）
+    min_named: int = 0                # 原版 min_named（不足时 fallback 标记补足）
+    max_named: int = 512
+    graft_ste: bool = True            # True=前向走三值网格 STE（原适配版）；False=连续 fp32 行（原版 splice_fp16 语义，写回时再量化）
     exclude_rows: str = ""           # 已接受版本的行集 json：选行阶段直接排除（叠加训练防覆盖）
     hard_frac: float = 0.0           # 轨迹样本只保留 CE 最高的这一比例（0=全用）
     pair_offset: int = 0             # 轮换起点（分段训练各段用不同偏移，保证覆盖全样本）
@@ -55,6 +73,8 @@ class PackedConfig:
     # ---- 训练
     steps: int = 60
     lr: float = 5e-3
+    beta1: float = 0.9               # 原版 AdamW betas=(0.9, 0.95)
+    beta2: float = 0.95
     weight_decay: float = 0.0
     warmup_steps: int = 5
     lr_schedule: str = "cosine"      # constant | linear | cosine
@@ -73,7 +93,13 @@ class PackedConfig:
     # ---- 防遗忘
     kl_lambda: float = 0.3
     kl_every: int = 4                # 每 N 步算一次背景 KL（0 = 关）
-    background_path: str = ""        # 每行一条背景 prompt；空则用内置 2 条
+    background_path: str = ""        # 每行一条背景 prompt；空则用内置 DEFAULT_BACKGROUND
+    background_size: int = 16        # 每次 KL 随机抽的背景条数（原版 7b: 16）
+    background_tokens: int = 64      # 每条背景截断 token 数（0=不截断；原版 48，短句不会触发）
+    # ---- 以下为原版 multiround sidecar 预留字段（尚未接入主循环，不算已移植）
+    lambda_prev: float = 0.3         # 预留：prev-KL（sidecar 未接）
+    cum_guard: float = 0.3           # 预留：累计守卫（sidecar 未接）
+    regression_size: int = 64        # 预留：回归集大小（sidecar 未接）
 
     # ---- 守卫
     guard_ratio: float = 0.5         # ||P-W_base||/||W_base|| 上限（0 = 关）
@@ -87,6 +113,7 @@ class PackedConfig:
     # ---- 验收
     verify_fix_ratio: float = 0.8
     verify_bg_kl_max: float = 0.05
+    verify_bg_kl_max_single: float = 0.2   # 原版：单条背景 KL 上限
     verify_generation: bool = True
     max_new_tokens: int = 8          # probe/wrong_span 生成长度
     verify_max_new_tokens: int = 64  # 验收生成长度（长答案至少要能吐出前 30 字）
@@ -167,5 +194,41 @@ class PackedConfig:
             import os
             if os.path.exists(self.background_path):
                 return [ln.strip() for ln in open(self.background_path, encoding="utf-8") if ln.strip()]
-        return ["What is the capital of France? Answer with only the city name.",
-                "1+1=? Answer with only the number."]
+        return list(DEFAULT_BACKGROUND)
+
+
+# 原版 q-lamt configs/background.txt 的 32 条背景续写（2026-12-15 完整移植）
+DEFAULT_BACKGROUND = [
+    "The capital of France is",
+    "2 + 2 =",
+    "The opposite of hot is",
+    "Python is a programming",
+    "The sun rises in the",
+    "A cat is a small",
+    "Water boils at",
+    "The largest planet is",
+    "She opened the door and",
+    "The quick brown fox",
+    "今天天气很",
+    "人工智能是一种",
+    "中国的首都是",
+    "请写一个计算两数之和的",
+    "阅读下面的文字并回答",
+    "The function returns the",
+    "The weather in the city was",
+    "A good programming language should",
+    "The user asked for a summary of",
+    "Machine learning models can",
+    "The meeting will start at",
+    "The history of the region is",
+    "请解释一下这个概念：",
+    "将下面的句子翻译成英文：",
+    "这是一个用于测试的普通句子，",
+    "The recipe calls for two",
+    "A reliable system must",
+    "The report shows that",
+    "Before running the experiment,",
+    "The student wrote a short",
+    "In the next section we",
+    "The answer to the question is",
+]

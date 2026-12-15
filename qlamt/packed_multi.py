@@ -96,6 +96,324 @@ class MultiShaper(PackedQLAMT):
         w = torch.cat(w_parts)
         return (ce * w).sum() / w.sum().clamp(min=1.0)
 
+    def locate_full(self, prompt, act_answer, grad_answer=""):
+        """原版 Q-LAMT locate 语义（2026-12-15 移植）：
+
+        - 激活分：在 prompt+wrong_span 的答案 span 上逐通道 max|h|（原版 capture_activation_scores）
+        - grad×act：在 prompt+target_span 上对 -log p(target) 反传，逐通道 sum |h * dL/dh|
+        - 每层池 topk_per_layer；gradxact 后每层保留 gradxact_keep（默认前半）
+        - balance_layers cap = balance_cap * len(candidates)/层；full_layers 限制候选层数
+        """
+        cfg = self.cfg
+        ids_a, lab_a = self._encode(prompt, act_answer)
+        ids_a = ids_a.to("cuda")
+        pos = (lab_a[0] != -100).nonzero().flatten()
+        if pos.numel() == 0:
+            raise ValueError("act span empty")
+        s, e = int(pos[0]), int(pos[-1]) + 1
+        if cfg.append_eos and e > s and int(ids_a[0, e - 1]) == int(self.tok.eos_token_id):
+            e -= 1
+        acts = {}
+        handles = []
+
+        def mk(name):
+            def hook(mod, inp, out):
+                y = out if isinstance(out, torch.Tensor) else out[0]
+                sl = y[0, s:e, :]
+                acts[name] = sl.detach().abs().amax(dim=0).float()
+            return hook
+
+        try:
+            self.model.eval()
+            for n in self.names:
+                handles.append(self._mod(n).register_forward_hook(mk(n)))
+            with torch.no_grad():
+                self.model(input_ids=ids_a, use_cache=False)
+        finally:
+            for h in handles:
+                h.remove()
+
+        gx = {}
+        if cfg.use_gradxact and grad_answer:
+            ids_g, lab_g = self._encode(prompt, grad_answer)
+            ids_g, lab_g = ids_g.to("cuda"), lab_g.to("cuda")
+            pg = (lab_g[0] != -100).nonzero().flatten()
+            s2, e2 = int(pg[0]), int(pg[-1]) + 1
+            if cfg.append_eos and e2 > s2 and int(ids_g[0, e2 - 1]) == int(self.tok.eos_token_id):
+                e2 -= 1
+            acts_g, grads_g = {}, {}
+            handles = []
+
+            def mkg(name):
+                def hook(mod, inp, out):
+                    y = out if isinstance(out, torch.Tensor) else out[0]
+                    sl = y[0, s2:e2, :]
+                    acts_g[name] = sl.detach()
+                    if sl.requires_grad:
+                        def bwd(g, name=name):
+                            grads_g[name] = g.detach()
+                        sl.register_hook(bwd)
+                return hook
+
+            self.model.eval()
+            self.model.zero_grad(set_to_none=True)
+            emb = self.model.get_input_embeddings()(ids_g)
+            if not emb.requires_grad:
+                emb.requires_grad_(True)
+            try:
+                for n in self.names:
+                    handles.append(self._mod(n).register_forward_hook(mkg(n)))
+                with torch.enable_grad():
+                    out = self.model(inputs_embeds=emb, use_cache=False)
+                    logp = F.log_softmax(out.logits[0, s2 - 1:e2 - 1, :].float(), dim=-1)
+                    tgt = ids_g[0, s2:e2]
+                    loss = -logp.gather(-1, tgt.unsqueeze(-1)).mean()
+                    loss.backward()
+            finally:
+                for h in handles:
+                    h.remove()
+                self.model.zero_grad(set_to_none=True)
+            for n in self.names:
+                h, g = acts_g.get(n), grads_g.get(n)
+                if h is not None and g is not None:
+                    gx[n] = (h.abs() * g.abs()).sum(dim=0).float()
+            try:
+                del emb
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+        per_layer = defaultdict(list)
+        for n, sc in acts.items():
+            lid = n.split(".")[2]
+            gv = gx.get(n)
+            for i, v in enumerate(sc.tolist()):
+                gscore = float(gv[i]) if gv is not None and i < gv.numel() else 0.0
+                per_layer[lid].append({"layer": lid, "name": n, "row": i,
+                                       "act": float(v), "gx": gscore})
+        cands = []
+        for lid, items in per_layer.items():
+            items.sort(key=lambda x: x["act"], reverse=True)
+            top = items[: max(1, int(cfg.topk_per_layer))]
+            if gx and cfg.gradxact_keep > 0:
+                keep_n = max(1, int(round(len(top) * cfg.gradxact_keep)))
+                top = sorted(top, key=lambda x: x["gx"], reverse=True)[:keep_n]
+            for c in top:
+                c["score"] = c["gx"] if gx else c["act"]
+                cands.append(c)
+        fl = int(getattr(cfg, "full_layers", 0) or 0)
+        if fl > 0:
+            by_l = defaultdict(list)
+            for c in cands:
+                by_l[c["layer"]].append(c)
+            ranked_l = sorted(by_l, key=lambda l: max(c["score"] for c in by_l[l]),
+                              reverse=True)[:fl]
+            cands = [c for l in ranked_l for c in by_l[l]]
+        if cfg.balance_layers and len(cands) > 4:
+            cap = max(1, int(cfg.balance_cap * len(cands)))
+            by_l = defaultdict(list)
+            for c in cands:
+                by_l[c["layer"]].append(c)
+            bal = []
+            for l, arr in by_l.items():
+                arr.sort(key=lambda x: x["score"], reverse=True)
+                bal.extend(arr[:cap])
+            cands = bal
+        cands.sort(key=lambda c: c["score"], reverse=True)
+        if len(cands) > cfg.max_candidates:
+            cands = cands[: cfg.max_candidates]
+        self.log(f"[locate-full] {len(cands)} candidates / {len(set(c['layer'] for c in cands))} layers"
+                 f" gx={'on' if gx else 'off'} span={s}:{e}")
+        return cands
+
+    def _mean_logp_ids(self, ids, labels, ablate=None):
+        """监督 token 上的 mean logp；ablate={module: rows} 用前向 hook 把那几行输出置零。"""
+        hooks = []
+        try:
+            if ablate:
+                for name, rows in ablate.items():
+                    mod = self._mod(name)
+                    idx = torch.tensor(sorted(rows), dtype=torch.long, device="cuda")
+                    def hook(mo, i, o, idx=idx):
+                        if isinstance(o, tuple):
+                            return (o[0].index_fill(-1, idx, 0.0),) + tuple(o[1:])
+                        return o.index_fill(-1, idx, 0.0)
+                    hooks.append(mod.register_forward_hook(hook))
+            with torch.no_grad():
+                logits = self._fwd(ids)
+                logp = F.log_softmax(logits[:, :-1], dim=-1)
+                mask = labels[:, 1:] != -100
+                lp = logp.gather(-1, ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+                return float((lp * mask).sum() / mask.clamp(min=1).sum())
+        finally:
+            for h in hooks:
+                h.remove()
+
+    def ablate_full(self, prompt, answer, cands, wrong=""):
+        """原版 Q-LAMT Ablator 的组消融 + 二分 + 阈值校准（packed 三值版）。
+
+        metric m = mean_logp(target) − mean_logp(wrong)（GLM 2026-12-15：用 margin；和为 sum 会让
+        同向变化的行互相抵消、且把上下文共同的噪声加进来）。无 wrong 时退化为 mean_logp(target)。
+        组级阈值 eps_ablate（可 null 校准）；叶子阈值 eps_row（校准模式下 = eps_row_ratio*eps_ablate，
+        否则用 cfg.epsilon_row）；子组剪枝阈值按 √k 缩放：eps_row*√k。
+        """
+        import math as _math
+        cfg = self.cfg
+        if not (wrong or "").strip():
+            raise ValueError("ablate_full 需要 wrong_span（metric m=mean_logp(target)-mean_logp(wrong)）")
+        self.model.eval()
+        ids_t, lab_t = self._encode(prompt, answer)
+        ids_t, lab_t = ids_t.to("cuda"), lab_t.to("cuda")
+        ids_w = lab_w = None
+        if wrong:
+            ids_w, lab_w = self._encode(prompt, wrong)
+            ids_w, lab_w = ids_w.to("cuda"), lab_w.to("cuda")
+        base_t = self._mean_logp_ids(ids_t, lab_t)
+        base_w = self._mean_logp_ids(ids_w, lab_w) if ids_w is not None else 0.0
+        base_m = base_t - base_w
+        cache = {}
+
+        def measure(rows):
+            key = tuple(sorted((c["name"], int(c["row"])) for c in rows))
+            if key in cache:
+                return cache[key]
+            ab = defaultdict(set)
+            for c in rows:
+                ab[c["name"]].add(int(c["row"]))
+            t = self._mean_logp_ids(ids_t, lab_t, ab)
+            w = self._mean_logp_ids(ids_w, lab_w, ab) if ids_w is not None else 0.0
+            out = ((t - w) - base_m, t - base_t, w - base_w)
+            cache[key] = out
+            return out
+
+        ratio = float(getattr(cfg, "eps_row_ratio", 0.0) or 0.0)
+        if cfg.calibrate_epsilon and cands:
+            import random as _r
+            rng = _r.Random(cfg.seed)
+            layers = sorted({c["layer"] for c in cands})
+            nulls = []
+            for _ in range(max(1, int(cfg.null_groups))):
+                lid = rng.choice(layers)
+                mods = [n for n in self.names if n.split(".")[2] == lid]
+                if not mods:
+                    continue
+                name = rng.choice(mods)
+                mod = self._mod(name)
+                g = min(int(cfg.group_size), int(mod.out_features))
+                rows = [{"name": name, "row": int(r), "layer": lid}
+                        for r in rng.sample(range(int(mod.out_features)), g)]
+                nulls.append(abs(measure(rows)[0]))
+            if nulls:
+                null_max = max(nulls)
+                qs = sorted(nulls)
+                q = qs[min(len(qs) - 1, int(0.95 * len(qs)))]
+                eps_ablate = max(float(cfg.min_epsilon), 1.5 * max(q, 0.5 * null_max))
+            else:
+                eps_ablate = float(cfg.epsilon_ablate)
+            if ratio > 0:
+                eps_row = max(float(cfg.min_epsilon), ratio * eps_ablate)
+            else:
+                eps_row = float(cfg.epsilon_row)
+        else:
+            eps_ablate = float(cfg.epsilon_ablate)
+            eps_row = float(cfg.epsilon_row)
+
+        by_layer = defaultdict(list)
+        for c in cands:
+            by_layer[c["layer"]].append(c)
+        gs = max(1, int(cfg.group_size))
+        groups = []
+        for lid in sorted(by_layer):
+            arr = by_layer[lid]
+            for i in range(0, len(arr), gs):
+                groups.append(arr[i:i + gs])
+
+        named = {}
+
+        def add(c, d):
+            dm, dt, dw = d
+            if abs(dm) < eps_row:
+                return
+            named[(c["name"], int(c["row"]))] = dict(c, ablate_delta=dm,
+                                                     delta_target=dt, delta_wrong=dw)
+
+        def bisect(rows):
+            d = measure(rows)
+            k = len(rows)
+            if k == 1:
+                add(rows[0], d)
+                return
+            # GLM：子组剪枝阈值按 √k 缩放 eps_row*√k（各级 FP 率一致、省 eval）
+            if abs(d[0]) < eps_row * _math.sqrt(k):
+                return
+            mid = k // 2
+            if rows[:mid]:
+                bisect(rows[:mid])
+            if rows[mid:]:
+                bisect(rows[mid:])
+
+        n_hit = 0
+        for g in groups:
+            d = measure(g)
+            if abs(d[0]) >= eps_ablate:
+                n_hit += 1
+                bisect(g)
+        if len(named) < int(cfg.min_named):
+            # 原版 fallback：逐个测候选（至多 min_named*3），按 |Δm| 补足到 min_named 并标 fallback
+            ranked = sorted(cands, key=lambda c: c.get("score", 0.0), reverse=True)
+            pool_fb = []
+            for c in ranked[: max(int(cfg.min_named) * 3, int(cfg.min_named))]:
+                k = (c["name"], int(c["row"]))
+                if k in named:
+                    continue
+                dm, dt, dw = measure([c])
+                pool_fb.append((abs(dm), c, dm, dt, dw))
+            pool_fb.sort(key=lambda x: x[0], reverse=True)
+            for _a, c, dm, dt, dw in pool_fb:
+                if len(named) >= int(cfg.min_named):
+                    break
+                k = (c["name"], int(c["row"]))
+                if k in named:
+                    continue
+                named[k] = dict(c, ablate_delta=dm, delta_target=dt, delta_wrong=dw, fallback=True)
+        kept = sorted(named.values(), key=lambda c: abs(c.get("ablate_delta", 0.0)), reverse=True)
+        if len(kept) > int(cfg.max_named):
+            kept = kept[: int(cfg.max_named)]
+        self.log(f"[ablate-full] margin={base_m:.4f} eps_a={eps_ablate:.5f} eps_r={eps_row:.5f} "
+                 f"ratio={ratio:.2f} groups={len(groups)} hit={n_hit} named={len(kept)} evals={len(cache)}")
+        return kept
+
+    def _bg_last_logp(self, texts, grad=False, chunk=4):
+        """原版 Q-LAMT 背景 KL 用的 last-token log-prob（raw text，右 padding，按 chunk 前向）。"""
+        bt = int(getattr(self.cfg, "background_tokens", 64) or 0)
+        tok = self.tok
+        old_side = getattr(tok, "padding_side", "right")
+        tok.padding_side = "right"
+        if getattr(tok, "pad_token_id", None) is None:
+            tok.pad_token = tok.eos_token
+        parts = []
+        try:
+            for i in range(0, len(texts), chunk):
+                part = texts[i:i + chunk]
+                kw = dict(add_special_tokens=False, padding=True, return_tensors="pt")
+                if bt > 0:
+                    kw.update(truncation=True, max_length=bt)
+                enc = tok(part, **kw)
+                ids = enc["input_ids"].to("cuda")
+                mask = enc["attention_mask"].to("cuda")
+                ctx = torch.enable_grad() if grad else torch.no_grad()
+                with ctx:
+                    out = self.model(input_ids=ids, attention_mask=mask, use_cache=False)
+                    last = mask.sum(dim=1).clamp(min=1) - 1
+                    rows = torch.arange(ids.shape[0], device=ids.device)
+                    logits = out.logits[rows, last, :].float()
+                    parts.append(F.log_softmax(logits, dim=-1))
+        finally:
+            tok.padding_side = old_side
+        if grad:
+            return parts
+        return torch.cat(parts, dim=0)
+
     def train_multi(self, failures):
         cfg = self.cfg
         self.cur_ctx = None
@@ -198,7 +516,37 @@ class MultiShaper(PackedQLAMT):
         if not params:
             raise RuntimeError("no graft params")
 
-        opt = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+        # 2026-12-15 完整移植：原版 train.py 的背景 KL（每 kl_every 步在背景句末 next-token
+        # 分布上 KL(base||cur)，λ=kl_lambda）。此前 train_multi 漏掉了这一项。
+        bg_all, base_bg = None, None
+        if cfg.kl_lambda > 0 and cfg.kl_every > 0:
+            raw = cfg.background_prompts()
+            if raw:
+                bg_all = list(raw)     # 原版：raw text tokenize，不做 chat template
+                base_bg = self._bg_last_logp(bg_all, grad=False)
+                self.log(f"[kl] 背景池 {len(bg_all)} 条（raw text）每次随机 "
+                         f"{min(int(cfg.background_size), len(bg_all))} 条 λ={cfg.kl_lambda} "
+                         f"every={cfg.kl_every} tokens<={cfg.background_tokens}")
+
+        if getattr(cfg, "full_qlamt", False) and cfg.graft_ste:
+            # GLM 开跑前确认：step0 断言（初始化 graft 行的固定-d0 有效权重严格等于 V4 基座）
+            from qlamt.packed import quantize_rows_fixed, dequant_rows as _dqr
+            worst = 0.0
+            for n in self.names:
+                mod = self._mod(n)
+                if mod.graft_w is None or getattr(mod, "graft_d0", None) is None:
+                    continue
+                base_rows = _dqr(mod.codes, mod.scales, mod.graft_rows, mod.in_features,
+                                 torch.float32, mod.signs, None)
+                eff = quantize_rows_fixed(mod.graft_w.detach().float(), mod.signs, mod.graft_d0)
+                worst = max(worst, float((eff - base_rows).abs().max()))
+            if worst > 1e-4:
+                raise RuntimeError(f"[step0] graft 初始化 != V4 基座: maxdiff={worst:.3g}")
+            self.log(f"[step0] 断言通过：graft 初始化有效权重 == V4 基座（maxdiff={worst:.2g}）")
+
+        opt = torch.optim.AdamW(params, lr=cfg.lr,
+                                betas=(float(cfg.beta1), float(cfg.beta2)),
+                                weight_decay=(0.0 if cfg.graft_ste else cfg.weight_decay))
         import math
         def lr_lambda(step):
             if step < cfg.warmup_steps:
@@ -214,6 +562,7 @@ class MultiShaper(PackedQLAMT):
         import random as _rnd
         _rnd.Random(cfg.seed).shuffle(enc_pairs)
         self.model.train()
+        self.model.zero_grad(set_to_none=True)   # GLM 确认 4：清掉 locate 可能留下的 graft_w.grad
         best, bad, ema = None, 0, None
         self.stop_info = None
         hist = []
@@ -229,8 +578,39 @@ class MultiShaper(PackedQLAMT):
                 (ce_i / max(1, cfg.grad_accum)).backward()
                 ce_sum += float(ce_i.item())
             ce = ce_sum / max(1, cfg.grad_accum)
+            kl_val = 0.0
+            if bg_all is not None and (s % cfg.kl_every == 0):
+                import random as _rr
+                rng = _rr.Random(int(cfg.seed) * 100003 + s)
+                n_sel = min(int(cfg.background_size), len(bg_all))
+                idx = rng.sample(range(len(bg_all)), n_sel)
+                sel_texts = [bg_all[i] for i in idx]
+                base_sel = base_bg[idx]
+                parts = self._bg_last_logp(sel_texts, grad=True)
+                n_bg = max(1, sum(x.shape[0] for x in parts))
+                off = 0
+                for cur in parts:
+                    c = cur.shape[0]
+                    base = base_sel[off:off + c].to(cur.device)
+                    off += c
+                    k_i = (base.exp() * (base - cur)).sum(dim=-1).mean()
+                    (cfg.kl_lambda * k_i * (c / n_bg)).backward()
+                    kl_val += float(k_i.detach().item()) * c / n_bg
             torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
             opt.step(); sched.step()
+            if cfg.graft_ste:
+                # GLM 复审：固定 d0 时每步后把 latent 折叠值夹回 [-d0, d0]
+                try:
+                    from qlamt.packed import clamp_rows_fixed
+                    with torch.no_grad():
+                        for n in self.names:
+                            mod = self._mod(n)
+                            if mod.graft_w is None or getattr(mod, "graft_d0", None) is None:
+                                continue
+                            mod.graft_w.data.copy_(clamp_rows_fixed(
+                                mod.graft_w.detach().float(), mod.signs, mod.graft_d0).to(mod.graft_w.dtype))
+                except Exception:
+                    pass
             ratio = 0.0
             if cfg.guard_ratio > 0 and (s % cfg.guard_every == 0):
                 with torch.no_grad():
@@ -246,14 +626,24 @@ class MultiShaper(PackedQLAMT):
                             r_row = r_row.clamp(max=cfg.guard_ratio)
                         ratio = max(ratio, float(r_row.max()))
             if s % cfg.log_every == 0 or s == 1:
-                self.log(f"[step {s}/{cfg.steps}] ce={ce:.4f} dnorm={ratio:.3f} "
+                self.log(f"[step {s}/{cfg.steps}] ce={ce:.4f} kl={kl_val:.5f} dnorm={ratio:.3f} "
                          f"{time.time()-t0:.0f}s")
-            hist.append({"step": s, "ce": ce, "dnorm": ratio})
+            hist.append({"step": s, "ce": ce, "kl": round(kl_val, 5), "dnorm": ratio})
             if cfg.ckpt_every > 0 and s % cfg.ckpt_every == 0:
                 try:
-                    ck = {n: {"rows": self._mod(n).graft_rows.cpu(),
-                              "values": self._mod(n).graft_w.detach().cpu()}
-                          for n in self.names if self._mod(n).graft_w is not None}
+                    ck = {}
+                    for n in self.names:
+                        mod = self._mod(n)
+                        if mod.graft_w is None:
+                            continue
+                        v_lat = mod.graft_w.detach().cpu()
+                        if cfg.graft_ste and getattr(mod, "graft_d0", None) is not None:
+                            from qlamt.packed import quantize_rows_fixed
+                            v_eff = quantize_rows_fixed(mod.graft_w.detach().float(),
+                                                        mod.signs, mod.graft_d0).cpu()
+                        else:
+                            v_eff = v_lat
+                        ck[n] = {"rows": mod.graft_rows.cpu(), "values": v_lat, "values_eff": v_eff}
                     torch.save(ck, os.path.join(self.cfg.out_dir, "graft_ckpt_step%d.pt" % s))
                 except Exception:
                     pass
@@ -292,6 +682,7 @@ def run_multi(cfg, failures):
     else:
         rows_by_name = None
 
+    abl_score = {}
     frozen = {}
     if cfg.exclude_rows and os.path.exists(cfg.exclude_rows):
         for k, v in json.load(open(cfg.exclude_rows, encoding="utf-8")).items():
@@ -314,6 +705,10 @@ def run_multi(cfg, failures):
             prompt, answer = f["prompt"], f["target_span"]
             m.cur_tools = f.get("tools")
             m.cur_system = f.get("system")
+        wrong_txt = (f.get("wrong_span") or "").strip()
+        if getattr(cfg, "full_qlamt", False) and not wrong_txt:
+            m.log(f"[skip-no-wrong] {f.get('id')}: full_qlamt 需要 wrong_span（原版双 metric），跳过")
+            continue
         try:
             ids, labels = m._encode(prompt, answer)
         except ValueError as e:
@@ -338,7 +733,10 @@ def run_multi(cfg, failures):
             cfg.use_gradxact = False
             m.log(f"[locate] {f['id']}: {n_tok}/{t_tok} tokens -> 关闭 gradxact 省显存")
         try:
-            cands = m.locate(prompt, answer)
+            if getattr(cfg, "full_qlamt", False):
+                cands = m.locate_full(prompt, wrong_txt or answer, answer)
+            else:
+                cands = m.locate(prompt, answer)
         except Exception as e:
             # 单条样本异常不再终止整轮（2026-12-14：locate 在个别样本上抛 TypeError）
             import traceback as _tb
@@ -370,8 +768,10 @@ def run_multi(cfg, failures):
             _s = c.get("score", 0.0)
             if _k not in pool or _s > pool[_k]:
                 pool[_k] = _s
-        # 长 prompt（>150 tokens）跳过精确消融，直接按一阶归因分数排序
-        if n_tok > 150 or t_tok > 128:
+        # 长 prompt（>150 tokens）默认跳过精确消融，直接按一阶归因分数排序；
+        # ablate_long=True 时对长 prompt 也做完整消融（2026-12-15：之前 CTF 样本 95% 跳过了 A 步）
+        if ((n_tok > 150 or t_tok > 128) and not getattr(cfg, "ablate_long", False)
+                and not getattr(cfg, "full_qlamt", False)):
             # 跨层按分数取。原来按层顺序截断，行会全挤在最前面的层。
             # 每模块限流，避免 16 个失败都指向同一批行、并集只有十几行。
             per_mod = max(12, cfg.min_rows // 16)
@@ -393,7 +793,12 @@ def run_multi(cfg, failures):
         else:
             top = cands[: cfg.ablate_candidates]
             try:
-                kept, _ = m.ablate_filter(prompt, answer, top)
+                if getattr(cfg, "full_qlamt", False):
+                    # 原版 A 步：组消融 + 二分 + 阈值（有 wrong_span 时用 target+wrong 双 metric）
+                    kept = m.ablate_full(prompt, answer, top,
+                                         wrong=f.get("wrong_span") or "")
+                else:
+                    kept, _ = m.ablate_filter(prompt, answer, top)
             except Exception as e:
                 import traceback as _tb
                 m.log("[skip-ablate] %s: %s: %s" % (f.get("id"), type(e).__name__, e))
@@ -403,7 +808,8 @@ def run_multi(cfg, failures):
                 except Exception:
                     pass
                 continue
-            if len(kept) < cfg.min_rows // len(failures):
+            if (not getattr(cfg, "full_qlamt", False)
+                    and len(kept) < cfg.min_rows // len(failures)):
                 seen_names = {(c["name"], c["row"]) for c in kept}
                 for c in cands[cfg.ablate_candidates:]:
                     if (c["name"], c["row"]) in seen_names:
@@ -413,6 +819,11 @@ def run_multi(cfg, failures):
                         break
         for c in kept:
             rows_union[c["name"]].add(c["row"])
+            if getattr(cfg, "full_qlamt", False):
+                _k = (c["name"], int(c["row"]))
+                _a = abs(float(c.get("ablate_delta", 0.0)))
+                if _a > abl_score.get(_k, -1.0):
+                    abl_score[_k] = _a
         m.log(f"[ablate] {f['id']}: {len(kept)} rows")
         try:
             json.dump({k: sorted(v) for k, v in rows_union.items()},
@@ -431,25 +842,43 @@ def run_multi(cfg, failures):
 
     m.cur_ctx = None
     if rows_by_name is None:
-        have = {(n, r) for n, rs in rows_union.items() for r in rs}
-        if len(have) < cfg.min_rows and pool:
-            rest = sorted(((s, k) for k, s in pool.items() if k not in have), reverse=True)
-            for s, (n, r) in rest:
-                rows_union[n].add(r)
-                have.add((n, r))
-                if len(have) >= cfg.min_rows:
-                    break
-            m.log(f"[rows] 候选池按分数补足到 {len(have)} 行（目标 {cfg.min_rows}）")
-        rows_by_name = {k: sorted(v) for k, v in rows_union.items()}
-        tot = sum(len(v) for v in rows_by_name.values())
-        if tot > cfg.max_rows:
+        if getattr(cfg, "full_qlamt", False):
+            # 完整移植：只保留消融确认的行（不用未消融候选池补足），按 |Δm| 截到 max_rows
+            flat = sorted(((abl_score.get((n, r), 0.0), n, r)
+                           for n, rs in rows_union.items() for r in rs), reverse=True)
+            tot = len(flat)
+            if tot > cfg.max_rows:
+                flat = flat[: cfg.max_rows]
+                m.log(f"[rows-full] 消融确认并集 {tot} -> 按 |Δm| 截 {cfg.max_rows}")
             trimmed = defaultdict(set)
-            for s, n, r in sorted(((pool.get((n, r), 0.0), n, r)
-                                   for n, rs in rows_by_name.items() for r in rs), reverse=True)[:cfg.max_rows]:
+            for _s, n, r in flat:
                 trimmed[n].add(r)
             rows_by_name = {k: sorted(v) for k, v in trimmed.items()}
-            m.log(f"[rows] 超过 max_rows，按分数裁剪 {tot} -> {cfg.max_rows}")
-        m.log(f"[rows] 并集 {sum(len(v) for v in rows_by_name.values())} 行 / {len(rows_by_name)} 模块")
+            m.log(f"[rows-full] 并集 {len(flat)} 行 / {len(rows_by_name)} 模块")
+        else:
+            have = {(n, r) for n, rs in rows_union.items() for r in rs}
+            # 2026-12-14：补在 min_rows 只能保底；行嫁接的容量实验需要能补到 max_rows。
+            # 目标取 max_rows，池子不够时自然停在池子大小。
+            if len(have) < cfg.max_rows and pool:
+                rest = sorted(((s, k) for k, s in pool.items() if k not in have), reverse=True)
+                for s, (n, r) in rest:
+                    if frozen and r in frozen.get(n, ()):
+                        continue
+                    rows_union[n].add(r)
+                    have.add((n, r))
+                    if len(have) >= cfg.max_rows:
+                        break
+                m.log(f"[rows] 候选池按分数补足到 {len(have)} 行（目标 {cfg.max_rows}）")
+            rows_by_name = {k: sorted(v) for k, v in rows_union.items()}
+            tot = sum(len(v) for v in rows_by_name.values())
+            if tot > cfg.max_rows:
+                trimmed = defaultdict(set)
+                for s, n, r in sorted(((pool.get((n, r), 0.0), n, r)
+                                       for n, rs in rows_by_name.items() for r in rs), reverse=True)[:cfg.max_rows]:
+                    trimmed[n].add(r)
+                rows_by_name = {k: sorted(v) for k, v in trimmed.items()}
+                m.log(f"[rows] 超过 max_rows，按分数裁剪 {tot} -> {cfg.max_rows}")
+            m.log(f"[rows] 并集 {sum(len(v) for v in rows_by_name.values())} 行 / {len(rows_by_name)} 模块")
         try:
             # rows_partial.json 是循环中的中间态；最终行集必须回写，供下游过滤/复用
             json.dump({k: sorted(v) for k, v in rows_by_name.items()},
@@ -459,6 +888,16 @@ def run_multi(cfg, failures):
             pass
     if not rows_by_name:
         raise RuntimeError("no rows")
+
+    if getattr(cfg, "select_only", False):
+        try:
+            json.dump({k: sorted(v) for k, v in rows_by_name.items()},
+                      open(os.path.join(cfg.out_dir, "rows_selected.json"), "w", encoding="utf-8"),
+                      ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+        m.log(f"[select-only] rows={sum(len(v) for v in rows_by_name.values())} / {len(rows_by_name)} modules")
+        return {"pass": False, "verify": {}, "version": None}
 
     m.materialize(rows_by_name, cfg.out_dir)
     m.graft(rows_by_name, from_hf=cfg.graft_from_hf)
@@ -470,13 +909,31 @@ def run_multi(cfg, failures):
             if mod is None:
                 continue
             rows = [int(r) for r in rec["rows"].tolist()]
-            mod.set_graft(rows, values=rec["values"].float().cuda())
+            # GLM 确认 3：续训恢复 latent values（不是 values_eff，否则半阈值内位移丢失）
+            vals = rec["values"].float().cuda()
+            mod.set_graft(rows, values=vals)
+            mod.graft_ste = bool(getattr(cfg, "graft_ste", True))
+            if mod.graft_ste:
+                from qlamt.packed import graft_scale0_from_scales
+                idx = torch.as_tensor(mod.graft_rows, dtype=torch.long, device=mod.scales.device)
+                mod.graft_d0 = graft_scale0_from_scales(mod.scales[idx]).to(mod.codes.device)
+            else:
+                mod.graft_d0 = None
             n += 1
         m.log(f"[init-graft] 从 {INIT_GRAFT} 恢复 {n} 个模块")
     hist = m.train_multi(failures)
 
-    graft_dump = {n: {"rows": m._mod(n).graft_rows.cpu(),
-                      "values": m._mod(n).graft_w.detach().cpu()} for n in rows_by_name}
+    graft_dump = {}
+    for n in rows_by_name:
+        mod = m._mod(n)
+        v_lat = mod.graft_w.detach().cpu()
+        if getattr(mod, "graft_ste", True) and getattr(mod, "graft_d0", None) is not None:
+            from qlamt.packed import quantize_rows_fixed
+            v_eff = quantize_rows_fixed(mod.graft_w.detach().float(),
+                                        mod.signs, mod.graft_d0).cpu()
+        else:
+            v_eff = v_lat
+        graft_dump[n] = {"rows": mod.graft_rows.cpu(), "values": v_lat, "values_eff": v_eff}
     torch.save(graft_dump, os.path.join(cfg.out_dir, "graft_trained.pt"))
 
     if cfg.skip_verify:
@@ -664,7 +1121,15 @@ def run_pairs(cfg, replay_failures):
             mod = m._mod(name)
             if mod is None:
                 continue
-            mod.set_graft([int(r) for r in rec["rows"].tolist()], values=rec["values"].float().cuda())
+            mod.set_graft([int(r) for r in rec["rows"].tolist()],
+                          values=rec["values"].float().cuda())
+            mod.graft_ste = bool(getattr(cfg, "graft_ste", True))
+            if mod.graft_ste:
+                from qlamt.packed import graft_scale0_from_scales
+                idx = torch.as_tensor(mod.graft_rows, dtype=torch.long, device=mod.scales.device)
+                mod.graft_d0 = graft_scale0_from_scales(mod.scales[idx]).to(mod.codes.device)
+            else:
+                mod.graft_d0 = None
             n += 1
         m.log("[init-graft] 恢复 %d 个模块" % n)
 

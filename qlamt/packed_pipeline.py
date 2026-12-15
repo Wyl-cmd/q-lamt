@@ -299,10 +299,27 @@ class PackedQLAMT:
         return w[torch.as_tensor(rows, dtype=torch.long)].float().cuda()
 
     def graft(self, rows_by_name, from_hf=True):
+        ste = bool(getattr(self.cfg, "graft_ste", True))
+        from qlamt.packed import (graft_scale0_from_scales, quantize_rows_fixed, dequant_rows)
         for n, rs in rows_by_name.items():
             vals = self._hf_rows(n, rs) if from_hf else None
-            self._mod(n).set_graft(rs, values=vals)
-        self.log(f"[graft] {len(rows_by_name)} modules, 行来源={'HF bf16' if from_hf else 'packed'}")
+            mod = self._mod(n)
+            mod.set_graft(rs, values=vals)
+            mod.graft_ste = ste
+            if ste:
+                idx = torch.as_tensor(mod.graft_rows, dtype=torch.long, device=mod.scales.device)
+                mod.graft_d0 = graft_scale0_from_scales(mod.scales[idx]).to(mod.codes.device)
+                # GLM 开跑前确认 2：幂等断言（quantize_fixed(dequant(base rows)) == base rows）
+                base_rows = dequant_rows(mod.codes, mod.scales, mod.graft_rows, mod.in_features,
+                                         torch.float32, mod.signs, None)
+                qbase = quantize_rows_fixed(base_rows, mod.signs, mod.graft_d0)
+                diff = float((qbase - base_rows).abs().max())
+                if diff > 1e-5:
+                    raise RuntimeError(f"[graft] fixed-d0 幂等断言失败 {n}: maxdiff={diff:.3g}")
+            else:
+                mod.graft_d0 = None
+        self.log(f"[graft] {len(rows_by_name)} modules, 行来源={'HF bf16' if from_hf else 'packed'}, "
+                 f"ste={ste}")
 
     # ------------------------------------------------------------ train
     def train(self, failure: dict):

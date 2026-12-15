@@ -1,0 +1,52 @@
+{
+ "protocol": {
+  "n_total": 64,
+  "n_teacher": 16,
+  "n_self": 48,
+  "k_candidates": 24,
+  "note": "first-order gradxact score vs exact ablation deltaNLL (target only, pre-full-port)"
+ },
+ "all": {
+  "n": 64,
+  "spearman_median": -0.018,
+  "spearman_mean": 0.009,
+  "overlap8_median": 0.375,
+  "overlap8_mean": 0.357,
+  "neg_delta_median": 0.542,
+  "neg_delta_mean": 0.534,
+  "top4_rank_median": 11.0,
+  "top4_rank_p90": 22,
+  "kept_mean": 14.5,
+  "locate_s_median": 2.3,
+  "ablate_s_median": 50.7
+ },
+ "teacher": {
+  "n": 16,
+  "spearman_median": -0.015,
+  "spearman_mean": 0.047,
+  "overlap8_median": 0.375,
+  "overlap8_mean": 0.344,
+  "neg_delta_median": 0.646,
+  "neg_delta_mean": 0.594,
+  "top4_rank_median": 11.0,
+  "top4_rank_p90": 21,
+  "kept_mean": 13.9,
+  "locate_s_median": 2.3,
+  "ablate_s_median": 50.5
+ },
+ "self": {
+  "n": 48,
+  "spearman_median": -0.029,
+  "spearman_mean": -0.004,
+  "overlap8_median": 0.375,
+  "overlap8_mean": 0.362,
+  "neg_delta_median": 0.5,
+  "neg_delta_mean": 0.514,
+  "top4_rank_median": 11.5,
+  "top4_rank_p90": 22,
+  "kept_mean": 14.7,
+  "locate_s_median": 2.3,
+  "ablate_s_median": 50.7
+ },
+ "criteria_glm": "top-8 overlap >=80% -> A-step useless; <=50% -> do A/B"
+}
