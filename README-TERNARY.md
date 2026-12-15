@@ -96,8 +96,8 @@
 
 - **Step 0 挖 wrong_span**：从 Fable-5 样本（seeds 6900+，避开 CTF96 的 6400–6495）选 56 候选，V4 T=1 采 4 个回答，取命令 ≠ 记录动作且 mean_logp 最高者为 wrong_span；49 条有效池，按 `margin=mean_logp(target)−mean_logp(wrong)` 升序取 32（24 train / 8 holdout），规则 2 条 paraphrase → **72 train 文件 / 24 holdout 文件**；holdout V4 baseline：fix_ratio 0/24（修复前，符合失败样本定义）。
 - **选行配置**：`full_qlamt=true, select_only=true, use_gradxact=false, topk_per_layer=16, full_layers=8, ablate_candidates=64, calibrate_epsilon=true, null_groups=16, group_size=8, eps_row_ratio=1.0, min_named=8, max_named=128, max_rows=128, metric=margin`。
-- **选行实测**：每样本 8 行（组消融 hit 0–3 组，叶子命中少，由原版 `min_named=8` fallback 按 |Δm| 补足）；`margin` −0.036~−0.093；`eps_a=eps_r` 0.0005–0.0018；evals 51–55/样本；详见 `results/v47_progress.json` 与提交时的日志。
-- **训练配置（待选行完成后自动执行）**：`--rows rows_selected.json`、`graft_ste=true`（固定 d0）、`lr=0.00165`、`grad_accum=8`、`steps=40`、`betas(0.9,0.95)`、`wd=0`、`warmup=4` constant、`kl_lambda=0.3/kl_every=4/background_size=16/background_tokens=64`、`ckpt_every=4`；训练前 step0 断言（初始化有效权重 == V4，maxdiff≤1e-4）。
+- **选行实测**：24 个基础样本，每样本 8 行（组消融 hit 0–3 组，叶子命中少，由原版 `min_named=8` fallback 按 |Δm| 补足）；`margin` −0.036~−0.093；`eps_a=eps_r` 0.0005–0.0018；evals 51–55/样本；并集 **38 行 / 10 模块**（`max_rows=128` 未触顶；24 样本中 23 个一次跑完，最后 1 个单独跑后合并，合并结果等价于全并集）。见 `results/v47_progress.json`。
+- **训练配置**：`--rows rows_selected.json`、`graft_ste=true`（固定 d0）、`lr=0.00165`、`grad_accum=8`、`steps=40`、`betas(0.9,0.95)`、`wd=0`、`warmup=4` constant、`kl_lambda=0.3/kl_every=4/background_size=16/background_tokens=64`、`ckpt_every=4`；训练前 step0 断言（初始化有效权重 == V4，**实测 maxdiff=0**）通过，约 57s/step，预计 ~38 分钟（2026-12-16 启动）。
 - **门禁流程**：逐 ckpt 统计 `flip_rows`、holdout fix_ratio、背景 KL mean/max；按 holdout+KL 选定唯一候选 → 构建候选 GGUF → broad_probe + CTF 全维度回归一次。
 
 ## 5. 阶段数据文件索引（`results/`）

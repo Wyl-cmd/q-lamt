@@ -171,5 +171,17 @@
   "base": "work/packed_v4 (V4)",
   "graft_ste": "fixed V4 block scale d0 (codes=clamp(round(v/d0),-1,1), clamp latent ±d0 per step)",
   "writeback": "values_eff = quantize_rows_fixed(graft_w); build_updated_rows uses values_eff; codes/scales reproduce base exactly (maxdiff 0.0)"
+ },
+ "selection_result": {
+  "base_samples": 24,
+  "rows_per_sample": 8,
+  "selected_union_rows": 38,
+  "selected_union_modules": 10,
+  "max_rows_cap": 128,
+  "note": "23 samples in select pass + 1 sample in select_last pass, merged; max_rows not binding so union == full union",
+  "train_started": "2026-12-16",
+  "step0_assert_maxdiff": 0.0,
+  "step_time_s": 57,
+  "planned_steps": 40
  }
 }
